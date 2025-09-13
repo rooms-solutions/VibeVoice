@@ -49,6 +49,12 @@ class VibeVoiceGenerationOutput(ModelOutput):
     sequences: torch.LongTensor = None
     speech_outputs: Optional[List[torch.FloatTensor]] = None
     reach_max_step_sample: Optional[torch.BoolTensor] = None
+    # Optional tokenizer streaming caches to enable continuity across calls
+    acoustic_cache: Optional["VibeVoiceTokenizerStreamingCache"] = None
+    semantic_cache: Optional["VibeVoiceTokenizerStreamingCache"] = None
+    # Optional LM cache state and attention mask for continuity
+    past_key_values: Optional[object] = None
+    attention_mask: Optional[torch.Tensor] = None
 
 class VibeVoiceTokenConstraintProcessor(LogitsProcessor):
     """Constrains token generation to only valid tokens during speech generation."""
@@ -274,9 +280,23 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
             speech_diffusion_id=tokenizer.speech_diffusion_id, 
             **kwargs
         )
+        # Ensure DynamicCache does not rely on self.config (VibeVoiceConfig lacks num_hidden_layers)
+        # Using 'dynamic_full' avoids passing a config into DynamicCache, which is compatible with Transformers 4.56
+        generation_config.cache_implementation = "dynamic_full"
         generation_config.speech_start_id = tokenizer.speech_start_id
         generation_config.speech_end_id = tokenizer.speech_end_id
         generation_config.speech_diffusion_id = tokenizer.speech_diffusion_id
+
+        # Allow reuse of past key values and masks across calls for continuity
+        pkv_in = kwargs.pop("past_key_values_in", None)
+        cache_pos_in = kwargs.pop("cache_position_in", None)
+        attn_in = kwargs.pop("attention_mask_in", None)
+        if pkv_in is not None:
+            model_kwargs["past_key_values"] = pkv_in
+        if cache_pos_in is not None:
+            model_kwargs["cache_position"] = cache_pos_in
+        if attn_in is not None:
+            model_kwargs["attention_mask"] = attn_in
 
         inputs_tensor, model_input_name, model_kwargs = self._prepare_model_inputs(inputs, generation_config.bos_token_id, model_kwargs)
         batch_size = inputs_tensor.shape[0]
@@ -300,8 +320,17 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
         )
 
         max_cache_length = generation_config.max_length - 1
-        self._prepare_cache_for_generation(generation_config, model_kwargs, None, batch_size, max_cache_length, device)
-        model_kwargs['cache_position'] = torch.arange(input_ids_length, device=device, dtype=torch.long)
+        # Align with installed Transformers (4.56.0) signature: no `device` arg
+        self._prepare_cache_for_generation(
+            generation_config,
+            model_kwargs,
+            None,  # assistant_model
+            batch_size,
+            max_cache_length,
+        )
+        # If cache_position provided, respect it; otherwise start from zero
+        if 'cache_position' not in model_kwargs or model_kwargs['cache_position'] is None or isinstance(model_kwargs['cache_position'], int):
+            model_kwargs['cache_position'] = torch.arange(input_ids_length, device=device, dtype=torch.long)
         for k, v in model_kwargs.items():
             if isinstance(v, torch.Tensor):
                 model_kwargs[k] = v.to(device=device)
@@ -383,8 +412,9 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
             None, None, tokenizer, return_processors=False, **negative_kwargs
         )
 
-        acoustic_cache = VibeVoiceTokenizerStreamingCache()
-        semantic_cache = VibeVoiceTokenizerStreamingCache()
+        # Reuse caches if provided to maintain continuity across calls
+        acoustic_cache = kwargs.pop("acoustic_cache_in", None) or kwargs.pop("acoustic_cache", None) or VibeVoiceTokenizerStreamingCache()
+        semantic_cache = kwargs.pop("semantic_cache_in", None) or kwargs.pop("semantic_cache", None) or VibeVoiceTokenizerStreamingCache()
         
         batch_size = input_ids.shape[0]
         device = input_ids.device
@@ -463,12 +493,14 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
 
             model_inputs = self.prepare_inputs_for_generation(input_ids, **model_kwargs)
             if is_prefill:
-                # we process the speech inputs only during the first generation step
-                prefill_inputs = {
-                    "speech_tensors": speech_tensors.to(device=device),
-                    "speech_masks": speech_masks.to(device),
-                    "speech_input_mask": speech_input_mask.to(device),
-                }
+                # Process speech inputs only on the first step, and only if provided
+                prefill_inputs = {}
+                if speech_tensors is not None:
+                    prefill_inputs["speech_tensors"] = speech_tensors.to(device)
+                if speech_masks is not None:
+                    prefill_inputs["speech_masks"] = speech_masks.to(device)
+                if speech_input_mask is not None:
+                    prefill_inputs["speech_input_mask"] = speech_input_mask.to(device)
                 is_prefill = False
             else:
                 _ = model_inputs.pop('inputs_embeds', None)
@@ -551,13 +583,14 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
                     negative_model_kwargs['attention_mask'][sample_idx, :] = 0
                     negative_model_kwargs['attention_mask'][sample_idx, -1] = 1
                 # update past key values
-                for layer_idx, (k_cache, v_cache) in enumerate(zip(negative_model_kwargs['past_key_values'].key_cache, 
-                                                                        negative_model_kwargs['past_key_values'].value_cache)):
-                    # Process each non-diffusion sample
-                    for sample_idx in diffusion_start_indices.tolist():
-                        # Shift cache for this sample
-                        k_cache[sample_idx, :, -1, :] = k_cache[sample_idx, :, 0, :].clone()
-                        v_cache[sample_idx, :, -1, :] = v_cache[sample_idx, :, 0, :].clone()
+                pkv = negative_model_kwargs.get('past_key_values', None)
+                if hasattr(pkv, 'key_cache') and hasattr(pkv, 'value_cache'):
+                    for layer_idx, (k_cache, v_cache) in enumerate(zip(pkv.key_cache, pkv.value_cache)):
+                        # Process each non-diffusion sample
+                        for sample_idx in diffusion_start_indices.tolist():
+                            # Shift cache for this sample
+                            k_cache[sample_idx, :, -1, :] = k_cache[sample_idx, :, 0, :].clone()
+                            v_cache[sample_idx, :, -1, :] = v_cache[sample_idx, :, 0, :].clone()
                 # update negative_input_ids
                 for sample_idx in diffusion_start_indices.tolist():
                     negative_input_ids[sample_idx, -1] = generation_config.speech_start_id
@@ -603,15 +636,16 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
                                 negative_model_kwargs['attention_mask'][sample_idx, start_idx:-1].clone()
                         negative_model_kwargs['attention_mask'][sample_idx, start_idx] = 0
 
-                    # 2. Update past_key_values
-                    for layer_idx, (k_cache, v_cache) in enumerate(zip(negative_model_kwargs['past_key_values'].key_cache, 
-                                                                        negative_model_kwargs['past_key_values'].value_cache)):
-                        # Process each non-diffusion sample
-                        for sample_idx, start_idx in zip(non_diffusion_indices.tolist(), start_indices.tolist()):
-                            if start_idx + 1 < k_cache.shape[2] - 1:
-                                # Shift cache for this sample
-                                k_cache[sample_idx, :, start_idx+1:, :] = k_cache[sample_idx, :, start_idx:-1, :].clone()
-                                v_cache[sample_idx, :, start_idx+1:, :] = v_cache[sample_idx, :, start_idx:-1, :].clone()
+                    # 2. Update past_key_values (only if cache exposes key/value tensors)
+                    pkv = negative_model_kwargs.get('past_key_values', None)
+                    if hasattr(pkv, 'key_cache') and hasattr(pkv, 'value_cache'):
+                        for layer_idx, (k_cache, v_cache) in enumerate(zip(pkv.key_cache, pkv.value_cache)):
+                            # Process each non-diffusion sample
+                            for sample_idx, start_idx in zip(non_diffusion_indices.tolist(), start_indices.tolist()):
+                                if start_idx + 1 < k_cache.shape[2] - 1:
+                                    # Shift cache for this sample
+                                    k_cache[sample_idx, :, start_idx+1:, :] = k_cache[sample_idx, :, start_idx:-1, :].clone()
+                                    v_cache[sample_idx, :, start_idx+1:, :] = v_cache[sample_idx, :, start_idx:-1, :].clone()
                     
                     # 3. Update negative_input_ids
                     for sample_idx, start_idx in zip(non_diffusion_indices.tolist(), start_indices.tolist()):
@@ -690,6 +724,10 @@ class VibeVoiceForConditionalGenerationInference(VibeVoicePreTrainedModel, Gener
             sequences=input_ids,
             speech_outputs=final_audio_outputs if return_speech else None,
             reach_max_step_sample=reach_max_step_sample,
+            acoustic_cache=acoustic_cache,
+            semantic_cache=semantic_cache,
+            past_key_values=model_kwargs.get('past_key_values', None),
+            attention_mask=model_kwargs.get('attention_mask', None),
         )
     
     @torch.no_grad()
